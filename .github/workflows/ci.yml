@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: |
+          sh -n runbook
+          sh -n tests/smoke.sh
+
+      - name: ShellCheck
+        run: shellcheck -S error runbook tests/smoke.sh
+
+      - name: Smoke tests
+        run: sh tests/smoke.sh

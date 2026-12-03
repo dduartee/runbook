@@ -1,6 +1,6 @@
 #!/bin/sh
-# runbook — lê anotações de comando do sistema e renderiza Markdown no terminal.
-# POSIX sh + awk. Sem dependência de projeto, banco, rede ou framework.
+# runbook — read system-wide command notes and render Markdown in the terminal.
+# POSIX sh + awk. No project, database, network, or framework dependency.
 
 set -eu
 
@@ -22,18 +22,18 @@ RESET=${ESC}[0m
 
 usage() {
     cat <<'EOF'
-uso:
-  runbook                 # lista os runbooks do projeto atual
-  runbook -l              # idem
-  runbook <nome|n>        # título + comandos de um runbook
-  runbook <nome|n> <passo> # comandos de um passo
-  runbook explain <n>     # detalhamento do runbook número <n> da lista
-  runbook -e <nome>       # edita (ou cria) um runbook
+usage:
+  runbook                 # list runbooks for the current project
+  runbook -l              # same as above
+  runbook <name|n>        # title + commands of one runbook
+  runbook <name|n> <step> # commands of one step
+  runbook explain <n>     # full detail of runbook number <n>
+  runbook -e <name>       # edit or create a runbook
 
-Os runbooks vivem no sistema, não no repositório:
+Runbooks live in the system, never in the repository:
   $RUNBOOK_HOME/runbooks/*.md
 
-Projeto atual: o topo do repositório git, ou o diretório atual.
+Current project: the Git repository root, or the current directory.
 EOF
 }
 
@@ -53,8 +53,8 @@ project_root() {
 
 project_of() {
     awk '
-        /^Projeto:/ {
-            sub(/^Projeto:[[:space:]]*/, "")
+        /^(Project|Projeto):/ {
+            sub(/^(Project|Projeto):[[:space:]]*/, "")
             sub(/[[:space:]]+$/, "")
             sub(/\/+$/, "")
             print
@@ -96,7 +96,7 @@ resolve_name() {
         return 0
     fi
     if [ "$rb_count" -gt 1 ]; then
-        die "nome ambíguo entre projetos: $rb_name"
+        die "ambiguous runbook name across projects: $rb_name"
     fi
     return 1
 }
@@ -119,12 +119,12 @@ list_runbooks() {
     rb_root=$1
     matching_files "$rb_root" "$TMP_FILE"
     if [ ! -s "$TMP_FILE" ]; then
-        printf 'Nenhum runbook para %s\n' "$rb_root"
-        printf 'Crie com: runbook -e <nome>\n'
+        printf 'No runbooks for %s\n' "$rb_root"
+        printf 'Create one with: runbook -e <name>\n'
         return 0
     fi
     rb_n=0
-    printf 'Runbooks para %s\n\n' "$rb_root"
+    printf 'Runbooks for %s\n\n' "$rb_root"
     while IFS= read -r rb_file; do
         rb_n=$((rb_n + 1))
         rb_title=$(awk '/^# / { sub(/^# /, ""); print; exit }' "$rb_file")
@@ -173,7 +173,7 @@ render_runbook() {
         }
 
         function meta(line) {
-            return line ~ /^(Projeto|Escopo|Data|Executado por|Reversível|Dry-run):/ ||
+            return line ~ /^(Project|Projeto|Scope|Escopo|Date|Data|Run by|Executado por|Reversible|Reversível|Dry-run):/ ||
                    line ~ /^---[[:space:]]*$/ ||
                    line ~ /^[[:space:]]*$/
         }
@@ -305,7 +305,7 @@ render_runbook() {
                 print inline(desc)
             }
             if (mode == "step" && (target < 1 || target > step)) {
-                print "runbook: passo " target " inexistente (há " step " passos)." > "/dev/stderr"
+                print "runbook: step " target " does not exist (runbook has " step " steps)." > "/dev/stderr"
                 exit 1
             }
         }
@@ -316,35 +316,35 @@ edit_runbook() {
     rb_root=$1
     rb_name=$2
     case $rb_name in
-        */*) die "nome não pode conter /" ;;
+        */*) die "name cannot contain /" ;;
     esac
     rb_file=$RUNBOOKS_DIR/$rb_name.md
     if [ ! -f "$rb_file" ]; then
         cat > "$rb_file" <<EOF
 # $rb_name
 
-Descrição curta do resultado esperado.
+Short description of the expected outcome.
 
-Projeto: $rb_root
+Project: $rb_root
 
-## Passo 1 — verbo no imperativo
+## Step 1 — imperative verb
 
-O que faz: uma linha.
+What it does: one line.
 
 \`\`\`bash
-comando
+command
 \`\`\`
 
-**Esperado**
+**Expected**
 \`\`\`
-saída esperada
+expected output
 \`\`\`
 
-**Realizado**
+**Actual**
 
-Verificar:
+Verify:
 \`\`\`bash
-comando que falha se não aconteceu
+command that fails if the step did not happen
 \`\`\`
 EOF
     fi
@@ -371,7 +371,7 @@ case $1 in
         [ $# -eq 2 ] || { usage >&2; exit 2; }
         rb_root=$(project_root)
         if ! rb_file=$(resolve_number "$2" "$rb_root"); then
-            printf 'runbook: número inválido: %s\n' "$2" >&2
+            printf 'runbook: invalid number: %s\n' "$2" >&2
             list_runbooks "$rb_root" >&2
             exit 1
         fi
@@ -382,14 +382,14 @@ case $1 in
         case $1 in
             ''|*[!0-9]*)
                 if ! rb_file=$(resolve_name "$1" "$rb_root"); then
-                    printf 'runbook: runbook não encontrado: %s\n' "$1" >&2
+                    printf 'runbook: runbook not found: %s\n' "$1" >&2
                     list_runbooks "$rb_root" >&2
                     exit 1
                 fi
                 ;;
             *)
                 if ! rb_file=$(resolve_number "$1" "$rb_root"); then
-                    printf 'runbook: número inválido: %s\n' "$1" >&2
+                    printf 'runbook: invalid number: %s\n' "$1" >&2
                     list_runbooks "$rb_root" >&2
                     exit 1
                 fi
@@ -399,7 +399,7 @@ case $1 in
             render_runbook "$rb_file" summary
         elif [ $# -eq 2 ]; then
             case $2 in
-                ''|*[!0-9]*) die "passo deve ser um número" ;;
+                ''|*[!0-9]*) die "step must be a number" ;;
             esac
             render_runbook "$rb_file" step "$2"
         else
