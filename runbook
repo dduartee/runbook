@@ -1,0 +1,410 @@
+#!/bin/sh
+# runbook — lê anotações de comando do sistema e renderiza Markdown no terminal.
+# POSIX sh + awk. Sem dependência de projeto, banco, rede ou framework.
+
+set -eu
+
+RUNBOOK_HOME=${RUNBOOK_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/runbook}
+RUNBOOKS_DIR=$RUNBOOK_HOME/runbooks
+TMP_FILE=$RUNBOOK_HOME/.list.$$
+
+mkdir -p "$RUNBOOKS_DIR"
+trap 'rm -f "$TMP_FILE"' EXIT
+
+ESC=$(printf '\033')
+BOLD=${ESC}[1m
+DIM=${ESC}[2m
+CYAN=${ESC}[36m
+MAGENTA=${ESC}[35m
+GREEN=${ESC}[32m
+YELLOW=${ESC}[33m
+RESET=${ESC}[0m
+
+usage() {
+    cat <<'EOF'
+uso:
+  runbook                 # lista os runbooks do projeto atual
+  runbook -l              # idem
+  runbook <nome|n>        # título + comandos de um runbook
+  runbook <nome|n> <passo> # comandos de um passo
+  runbook explain <n>     # detalhamento do runbook número <n> da lista
+  runbook -e <nome>       # edita (ou cria) um runbook
+
+Os runbooks vivem no sistema, não no repositório:
+  $RUNBOOK_HOME/runbooks/*.md
+
+Projeto atual: o topo do repositório git, ou o diretório atual.
+EOF
+}
+
+die() {
+    printf 'runbook: %s\n' "$*" >&2
+    exit 1
+}
+
+project_root() {
+    if command -v git >/dev/null 2>&1; then
+        rb_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    else
+        rb_root=$(pwd)
+    fi
+    (cd "$rb_root" && pwd -P)
+}
+
+project_of() {
+    awk '
+        /^Projeto:/ {
+            sub(/^Projeto:[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            sub(/\/+$/, "")
+            print
+            exit
+        }
+    ' "$1"
+}
+
+matching_files() {
+    rb_root=$1
+    rb_out=$2
+    : > "$rb_out"
+    for rb_file in "$RUNBOOKS_DIR"/*.md; do
+        [ -f "$rb_file" ] || continue
+        rb_proj=$(project_of "$rb_file")
+        case $rb_proj in
+            ''|'*'|"$rb_root") printf '%s\n' "$rb_file" >> "$rb_out" ;;
+        esac
+    done
+}
+
+resolve_name() {
+    rb_name=$1
+    rb_root=$2
+    rb_name=${rb_name%.md}
+    matching_files "$rb_root" "$TMP_FILE"
+    rb_count=0
+    rb_found=
+    while IFS= read -r rb_file; do
+        rb_base=${rb_file##*/}
+        rb_stem=${rb_base%.md}
+        if [ "$rb_stem" = "$rb_name" ]; then
+            rb_count=$((rb_count + 1))
+            rb_found=$rb_file
+        fi
+    done < "$TMP_FILE"
+    if [ "$rb_count" -eq 1 ]; then
+        printf '%s\n' "$rb_found"
+        return 0
+    fi
+    if [ "$rb_count" -gt 1 ]; then
+        die "nome ambíguo entre projetos: $rb_name"
+    fi
+    return 1
+}
+
+resolve_number() {
+    rb_num=$1
+    rb_root=$2
+    case $rb_num in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    matching_files "$rb_root" "$TMP_FILE"
+    rb_total=$(wc -l < "$TMP_FILE" | tr -d ' ')
+    if [ "$rb_num" -lt 1 ] || [ "$rb_num" -gt "$rb_total" ]; then
+        return 1
+    fi
+    sed -n "${rb_num}p" "$TMP_FILE"
+}
+
+list_runbooks() {
+    rb_root=$1
+    matching_files "$rb_root" "$TMP_FILE"
+    if [ ! -s "$TMP_FILE" ]; then
+        printf 'Nenhum runbook para %s\n' "$rb_root"
+        printf 'Crie com: runbook -e <nome>\n'
+        return 0
+    fi
+    rb_n=0
+    printf 'Runbooks para %s\n\n' "$rb_root"
+    while IFS= read -r rb_file; do
+        rb_n=$((rb_n + 1))
+        rb_title=$(awk '/^# / { sub(/^# /, ""); print; exit }' "$rb_file")
+        printf '  %2d  %-32s %s\n' "$rb_n" "${rb_file##*/}" "${rb_title:-${rb_file##*/}}"
+    done < "$TMP_FILE"
+}
+
+render_runbook() {
+    rb_file=$1
+    rb_mode=$2
+    rb_step=${3:-0}
+    awk \
+        -v mode="$rb_mode" \
+        -v target="$rb_step" \
+        -v bold="$BOLD" \
+        -v dim="$DIM" \
+        -v cyan="$CYAN" \
+        -v magenta="$MAGENTA" \
+        -v green="$GREEN" \
+        -v yellow="$YELLOW" \
+        -v reset="$RESET" '
+        function inline(s,    out) {
+            out = s
+            while (match(out, /`[^`]+`/)) {
+                code = substr(out, RSTART + 1, RLENGTH - 2)
+                out = substr(out, 1, RSTART - 1) yellow code reset substr(out, RSTART + RLENGTH)
+            }
+            while (match(out, /\*\*[^*]+\*\*/)) {
+                code = substr(out, RSTART + 2, RLENGTH - 4)
+                out = substr(out, 1, RSTART - 1) bold code reset substr(out, RSTART + RLENGTH)
+            }
+            return out
+        }
+
+        function header_visible() {
+            return mode == "detail" || mode == "summary" || mode == "step"
+        }
+
+        function visible() {
+            return mode == "detail" || mode == "summary" ||
+                   (mode == "step" && step == target)
+        }
+
+        function shell(lang) {
+            return lang ~ /^(bash|sh|shell|zsh|console|fish|cmd|powershell)$/
+        }
+
+        function meta(line) {
+            return line ~ /^(Projeto|Escopo|Data|Executado por|Reversível|Dry-run):/ ||
+                   line ~ /^---[[:space:]]*$/ ||
+                   line ~ /^[[:space:]]*$/
+        }
+
+        BEGIN {
+            step = 0
+            in_code = 0
+            lang = ""
+            title = ""
+            desc = ""
+            printed = 0
+            show_block = 0
+            shell_seen = 0
+        }
+
+        /^# / && title == "" {
+            title = $0
+            sub(/^# /, "", title)
+            if (header_visible()) {
+                print bold cyan "# " inline(title) reset
+                printed = 1
+            }
+            next
+        }
+
+        /^## / && !in_code {
+            if (step == 0 && header_visible()) {
+                if (mode == "detail") {
+                    print ""
+                    if (desc != "") { print inline(desc); print "" }
+                } else {
+                    print ""
+                }
+                desc = ""
+            }
+            step++
+            shell_seen = 0
+            heading = $0
+            sub(/^## /, "", heading)
+            if (visible()) {
+                if (mode == "summary" && step > 1) print ""
+                print bold magenta "## " inline(heading) reset
+            }
+            next
+        }
+
+        /^### / && !in_code {
+            heading = $0
+            sub(/^### /, "", heading)
+            if (visible()) print bold yellow "### " inline(heading) reset
+            next
+        }
+
+        title != "" && step == 0 && !in_code {
+            if (!meta($0)) desc = desc (desc == "" ? "" : "\n") $0
+            next
+        }
+
+        /^```/ {
+            if (in_code) {
+                if (show_block) print dim "  └─" reset
+                in_code = 0
+                lang = ""
+                show_block = 0
+            } else {
+                fence = $0
+                sub(/^```/, "", fence)
+                gsub(/[[:space:]]/, "", fence)
+                lang = tolower(fence)
+                in_code = 1
+                show_block = visible()
+                if (show_block && mode != "detail" && !shell(lang)) {
+                    show_block = 0
+                }
+                if (show_block && mode != "detail" && shell(lang)) {
+                    if (shell_seen) {
+                        show_block = 0
+                    } else {
+                        shell_seen = 1
+                    }
+                }
+                if (show_block) {
+                    if (mode == "summary" || mode == "step") print ""
+                    name = (lang == "" ? "text" : lang)
+                    print dim "  ┌─ " name reset
+                }
+            }
+            next
+        }
+
+        in_code {
+            if (show_block) {
+                if (lang ~ /^(bash|sh|shell|zsh|console|fish|cmd|powershell)$/) {
+                    print green "  │ " reset $0
+                } else {
+                    print dim "  │ " $0 reset
+                }
+            }
+            next
+        }
+
+        {
+            if (mode == "detail" && visible()) {
+                line = $0
+                if (line ~ /^[[:space:]]*[-*] /) {
+                    sub(/^[[:space:]]*[-*] /, "", line)
+                    print "  • " inline(line)
+                } else if (line ~ /^> /) {
+                    sub(/^> /, "", line)
+                    print dim "  │ " reset inline(line)
+                } else if (line ~ /^---[[:space:]]*$/) {
+                    print dim "  ────────────────────────────────────────" reset
+                } else if (line ~ /^[[:space:]]*$/) {
+                    print ""
+                } else {
+                    print inline(line)
+                }
+            }
+            next
+        }
+
+        END {
+            if (title == "") title = FILENAME
+            if (header_visible() && !printed) {
+                print bold cyan "# " inline(title) reset
+            }
+            if (mode == "detail" && step == 0 && desc != "") {
+                print ""
+                print inline(desc)
+            }
+            if (mode == "step" && (target < 1 || target > step)) {
+                print "runbook: passo " target " inexistente (há " step " passos)." > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$rb_file"
+}
+
+edit_runbook() {
+    rb_root=$1
+    rb_name=$2
+    case $rb_name in
+        */*) die "nome não pode conter /" ;;
+    esac
+    rb_file=$RUNBOOKS_DIR/$rb_name.md
+    if [ ! -f "$rb_file" ]; then
+        cat > "$rb_file" <<EOF
+# $rb_name
+
+Descrição curta do resultado esperado.
+
+Projeto: $rb_root
+
+## Passo 1 — verbo no imperativo
+
+O que faz: uma linha.
+
+\`\`\`bash
+comando
+\`\`\`
+
+**Esperado**
+\`\`\`
+saída esperada
+\`\`\`
+
+**Realizado**
+
+Verificar:
+\`\`\`bash
+comando que falha se não aconteceu
+\`\`\`
+EOF
+    fi
+    ${EDITOR:-vi} "$rb_file"
+}
+
+[ $# -gt 0 ] || set -- auto
+
+case $1 in
+    -h|--help)
+        usage
+        ;;
+    -l|--list)
+        list_runbooks "$(project_root)"
+        ;;
+    -e|--edit)
+        [ $# -eq 2 ] || { usage >&2; exit 2; }
+        edit_runbook "$(project_root)" "$2"
+        ;;
+    auto)
+        list_runbooks "$(project_root)"
+        ;;
+    explain)
+        [ $# -eq 2 ] || { usage >&2; exit 2; }
+        rb_root=$(project_root)
+        if ! rb_file=$(resolve_number "$2" "$rb_root"); then
+            printf 'runbook: número inválido: %s\n' "$2" >&2
+            list_runbooks "$rb_root" >&2
+            exit 1
+        fi
+        render_runbook "$rb_file" detail
+        ;;
+    *)
+        rb_root=$(project_root)
+        case $1 in
+            ''|*[!0-9]*)
+                if ! rb_file=$(resolve_name "$1" "$rb_root"); then
+                    printf 'runbook: runbook não encontrado: %s\n' "$1" >&2
+                    list_runbooks "$rb_root" >&2
+                    exit 1
+                fi
+                ;;
+            *)
+                if ! rb_file=$(resolve_number "$1" "$rb_root"); then
+                    printf 'runbook: número inválido: %s\n' "$1" >&2
+                    list_runbooks "$rb_root" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        if [ $# -eq 1 ]; then
+            render_runbook "$rb_file" summary
+        elif [ $# -eq 2 ]; then
+            case $2 in
+                ''|*[!0-9]*) die "passo deve ser um número" ;;
+            esac
+            render_runbook "$rb_file" step "$2"
+        else
+            usage >&2
+            exit 2
+        fi
+        ;;
+esac
